@@ -31,14 +31,21 @@ enum DisplayControl {
     private static let nameCacheKey = "DisplayNameCache"
     private static let disabledKey = "DisabledDisplays"
 
+    /// `kDisplayVendorIDUnknown`. A display we soft-disconnected no longer has
+    /// a monitor EDID, so CoreGraphics reports this instead of the real vendor.
+    private static let unknownVendorID: UInt32 = 0x756E6B6E // 'unkn'
+    /// Model number CoreGraphics uses for a virtual display with no panel.
+    private static let virtualModelID: UInt32 = 0x76697274 // 'virt'
+
     /// Names are cached because a disabled display is no longer backed by an
     /// NSScreen, and we still need something to label its menu item with.
+    /// Empty strings are not names: `localizedName` comes back blank for the
+    /// virtual stand-in, and a cached "" used to win over every fallback.
     private static var nameCache: [String: String] =
         defaults.dictionary(forKey: nameCacheKey) as? [String: String] ?? [:]
 
-    /// Displays this app switched off. CGSGetDisplayList also reports phantom
-    /// displays that are inactive but not physically there, and the two are
-    /// indistinguishable by flags, so we only ever offer back the ones we took away.
+    /// Displays this app switched off, keyed by vendor/model/serial. The record
+    /// is only cleared once that display is active again.
     private static var disabled: Set<String> =
         Set(defaults.stringArray(forKey: disabledKey) ?? [])
 
@@ -46,23 +53,46 @@ enum DisplayControl {
         "\(CGDisplayVendorNumber(id))-\(CGDisplayModelNumber(id))-\(CGDisplaySerialNumber(id))"
     }
 
+    /// True once a soft-disconnect has stripped the EDID. Vendor and model
+    /// collapse to 'unkn' / 'virt', so the key no longer matches the cache
+    /// entry written while the panel was on.
+    private static func isUnidentified(_ id: CGDirectDisplayID) -> Bool {
+        CGDisplayVendorNumber(id) == unknownVendorID
+            && CGDisplayModelNumber(id) == virtualModelID
+    }
+
     private static func refreshNameCache() {
         var changed = false
+        let blankKeys = nameCache.filter {
+            $0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.map(\.key)
+        if !blankKeys.isEmpty {
+            blankKeys.forEach { nameCache.removeValue(forKey: $0) }
+            changed = true
+        }
         for screen in NSScreen.screens {
             guard let number = screen.deviceDescription[
                 NSDeviceDescriptionKey("NSScreenNumber")
             ] as? NSNumber else { continue }
+            let trimmed = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
             let k = key(for: CGDirectDisplayID(number.uint32Value))
-            if nameCache[k] != screen.localizedName {
-                nameCache[k] = screen.localizedName
+            if nameCache[k] != trimmed {
+                nameCache[k] = trimmed
                 changed = true
             }
         }
         if changed { defaults.set(nameCache, forKey: nameCacheKey) }
     }
 
+    private static func cachedName(_ key: String) -> String? {
+        guard let name = nameCache[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty else { return nil }
+        return name
+    }
+
     private static func name(for id: CGDirectDisplayID) -> String {
-        if let cached = nameCache[key(for: id)] { return cached }
+        if let cached = cachedName(key(for: id)) { return cached }
         if CGDisplayIsBuiltin(id) != 0 { return "Built-in Display" }
         return String(format: "Display %u", id)
     }
@@ -90,23 +120,57 @@ enum DisplayControl {
         }
 
         // A display that came back on its own (replugged, say) is no longer ours to restore.
-        let onlineKeys = Set(result.filter(\.isActive).map { key(for: $0.id) })
-        var stillDisabled: Set<String> = []
+        // Do not drop a key just because this callback cannot see the panel.
+        // That race is what left the menu showing only Studio Display.
+        let activeKeys = Set(result.filter(\.isActive).map { key(for: $0.id) })
+        let stillDisabled = disabled.subtracting(activeKeys)
 
+        // A disconnected external leaves CGGetOnlineDisplayList but stays here
+        // with its real EDID, so the menu can offer to turn it back on. Skip
+        // the closed built-in panel, and the 'unkn'/'virt' stand-in, which
+        // are not that monitor.
         for id in allIDs() where !result.contains(where: { $0.id == id }) {
-            let k = key(for: id)
-            guard disabled.contains(k), !onlineKeys.contains(k) else { continue }
-            stillDisabled.insert(k)
-            result.append(Display(id: id, name: name(for: id), isActive: false))
+            if CGDisplayIsBuiltin(id) != 0 || isUnidentified(id) { continue }
+            result.append(Display(
+                id: id,
+                name: name(for: id),
+                isActive: CGDisplayIsActive(id) != 0
+            ))
         }
 
-        // Anything we no longer see at all has been unplugged; stop tracking it.
+        // Sometimes the EDID is already gone and the only trace is one virtual
+        // stand-in. With one display switched off, that row is the monitor.
+        let visibleKeys = Set(result.map { key(for: $0.id) })
+        let missing = stillDisabled.subtracting(visibleKeys)
+        if missing.count == 1, let missingKey = missing.first {
+            let candidates = unidentifiedInactiveIDs(in: result)
+            if candidates.count == 1, let id = candidates.first {
+                let saved = cachedName(missingKey) ?? name(for: id)
+                if let index = result.firstIndex(where: { $0.id == id }) {
+                    result[index] = Display(id: id, name: saved, isActive: false)
+                } else {
+                    result.append(Display(id: id, name: saved, isActive: false))
+                }
+            }
+        }
+
         if stillDisabled != disabled {
             disabled = stillDisabled
             defaults.set(Array(disabled), forKey: disabledKey)
         }
 
         return result
+    }
+
+    private static func unidentifiedInactiveIDs(in result: [Display]) -> [CGDirectDisplayID] {
+        var seen = Set<CGDirectDisplayID>()
+        var ids: [CGDirectDisplayID] = []
+        for id in result.map(\.id) + allIDs() where seen.insert(id).inserted {
+            if isUnidentified(id) && CGDisplayIsActive(id) == 0 {
+                ids.append(id)
+            }
+        }
+        return ids
     }
 
     /// Switch every display we turned off back on, so quitting can never leave
