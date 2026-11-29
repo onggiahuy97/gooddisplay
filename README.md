@@ -38,6 +38,15 @@ window and no Dock icon.
 - Displays don't stay off across a restart — a dark screen at login, before the
   app has launched, would be worse than the alternative.
 
+### AirPods listening mode
+
+When AirPods with noise cancellation are connected, the menu also lists
+Off / Noise Cancellation / Transparency / Adaptive under the headphones' name.
+The app uses the private `setListeningMode:` on `IOBluetoothDevice`
+(1 Off, 2 Noise Cancellation, 3 Transparency, 4 Adaptive). macOS doesn't
+report the current mode to a freshly launched process, so no mode is checked
+until you pick one from this menu.
+
 ## How it works
 
 The app calls `CGSConfigureDisplayEnabled`, a private CoreGraphics function, to

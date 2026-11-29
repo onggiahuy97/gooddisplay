@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import IOBluetooth
 
 private func reconfigurationCallback(
     display: CGDirectDisplayID,
@@ -11,7 +12,7 @@ private func reconfigurationCallback(
     DispatchQueue.main.async { delegate.rebuildMenu() }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -21,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             accessibilityDescription: "Monitor Toggle"
         )
         statusItem.menu = NSMenu()
+        statusItem.menu!.delegate = self
         rebuildMenu()
 
         CGDisplayRegisterReconfigurationCallback(
@@ -31,6 +33,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         DisplayControl.restoreAll()
+    }
+
+    /// Headphones connect and disconnect without any display event, so the
+    /// menu is rebuilt every time it opens.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        rebuildMenu()
     }
 
     func rebuildMenu() {
@@ -62,6 +70,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(item)
         }
 
+        for device in AudioControl.devices() {
+            menu.addItem(.separator())
+            menu.addItem(withTitle: device.name ?? "Headphones", action: nil, keyEquivalent: "")
+            let current = AudioControl.mode(of: device)
+            for mode in ListeningMode.allCases {
+                let item = NSMenuItem(
+                    title: mode.title,
+                    action: #selector(setListeningMode(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.state = mode == current ? .on : .off
+                item.indentationLevel = 1
+                item.representedObject = (device, mode)
+                menu.addItem(item)
+            }
+        }
+
         menu.addItem(.separator())
         let quit = NSMenuItem(
             title: "Quit",
@@ -77,6 +103,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             presentError(error, display: display.name)
         }
         rebuildMenu()
+    }
+
+    @objc private func setListeningMode(_ sender: NSMenuItem) {
+        guard let (device, mode) = sender.representedObject as? (IOBluetoothDevice, ListeningMode)
+        else { return }
+        AudioControl.setMode(mode, for: device)
     }
 
     private func presentError(_ message: String, display: String) {
